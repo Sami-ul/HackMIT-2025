@@ -1,8 +1,8 @@
 import './globals.css'
 
 export const metadata = {
-  title: 'Startup Map',
-  description: 'Interactive map of YCombinator startups',
+  title: 'Venture Thesis Map',
+  description: 'Market mapping workspace for venture thesis research',
 }
 
 export default function RootLayout({

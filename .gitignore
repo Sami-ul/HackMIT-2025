@@ -3,6 +3,8 @@ node_modules
 .next
 /__pycache__
 .venv
+logs/
+*.tsbuildinfo
 
 # Large ML model files
 *.lib

@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DeckGL from '@deck.gl/react';
-import { ScatterplotLayer, LineLayer, TextLayer, IconLayer } from '@deck.gl/layers';
-import { OrthographicView, COORDINATE_SYSTEM } from '@deck.gl/core';
-
+import { LineLayer, ScatterplotLayer } from '@deck.gl/layers';
+import { OrthographicView } from '@deck.gl/core';
+import { AnimatePresence, motion } from 'framer-motion';
 
 interface Point {
   id: number;
@@ -18,956 +18,1248 @@ interface Point {
   batch?: string;
   stage?: string;
   logo_url?: string;
-  team_size?: number;
   cluster_id?: number;
 }
 
-interface Neighbor {
-  id: number;
-  distance: number;
+interface ScoredPoint extends Point {
+  score: number;
+  reasons: string[];
 }
 
-interface StartupForm {
-  name: string;
-  one_liner: string;
-  long_description: string;
-  tags: string[];
+interface SignalStat {
+  tag: string;
+  matched: number;
+  total: number;
+  successful: number;
+  inactive: number;
+  successRate: number;
+  inactiveRate: number;
+}
+
+interface TagStat {
+  tag: string;
+  count: number;
+}
+
+interface ThesisAnalysis {
+  tokens: string[];
+  scored: ScoredPoint[];
+  matches: ScoredPoint[];
+  topComps: ScoredPoint[];
+  topTags: TagStat[];
+  crowdedZones: SignalStat[];
+  whiteSpaces: SignalStat[];
+  riskZones: SignalStat[];
+  outcome: {
+    active: number;
+    acquired: number;
+    public: number;
+    inactive: number;
+  };
+}
+
+type ViewMode = 'thesis' | 'outcome';
+type InsightTab = 'brief' | 'comps' | 'signals' | 'questions';
+
+const THESIS_EXAMPLES = [
+  'Vertical AI for regulated healthcare admin workflows',
+  'Developer infrastructure for AI agents and automated QA',
+  'Climate hard tech for industrial supply chains',
+];
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://127.0.0.1:8003';
+
+const STOP_WORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'as',
+  'at',
+  'be',
+  'by',
+  'for',
+  'from',
+  'in',
+  'into',
+  'is',
+  'it',
+  'of',
+  'on',
+  'or',
+  'our',
+  'that',
+  'the',
+  'their',
+  'to',
+  'with',
+  'we',
+  'who',
+]);
+
+const STATUS_COLORS: Record<string, [number, number, number, number]> = {
+  active: [214, 80, 60, 170],
+  acquired: [185, 28, 28, 220],
+  public: [79, 22, 22, 235],
+  inactive: [196, 181, 173, 110],
+  unknown: [220, 205, 198, 85],
+};
+
+const DEFAULT_VIEW_STATE = {
+  target: [0, 0, 0] as [number, number, number],
+  zoom: 1.4,
+  minZoom: 0,
+  maxZoom: 12,
+};
+
+const NAV_ITEMS = [
+  { key: 'solutions', label: 'Solutions' },
+  { key: 'market', label: 'Market map' },
+  { key: 'comps', label: 'Comps' },
+  { key: 'diligence', label: 'Diligence' },
+] as const;
+
+type NavAction = typeof NAV_ITEMS[number]['key'];
+
+const BUTTON_MOTION = {
+  whileHover: { y: -1 },
+  whileTap: { scale: 0.98 },
+  transition: { type: 'spring', stiffness: 520, damping: 32 },
+} as const;
+
+const PANEL_MOTION = {
+  initial: { opacity: 0, y: 8 },
+  animate: { opacity: 1, y: 0 },
+  exit: { opacity: 0, y: -8 },
+  transition: { duration: 0.18 },
+} as const;
+
+function normalizeText(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9+#\s-]/g, ' ');
+}
+
+function tokenize(value: string) {
+  return Array.from(new Set(
+    normalizeText(value)
+      .split(/\s+/)
+      .map((token) => token.trim())
+      .filter((token) => token.length > 2 && !STOP_WORDS.has(token))
+  ));
+}
+
+function pointText(point: Point) {
+  return normalizeText([
+    point.name,
+    point.one_liner,
+    point.long_description,
+    ...(point.tags || []),
+  ].join(' '));
+}
+
+function getStatusKey(point: Point) {
+  return (point.status || 'unknown').toLowerCase();
+}
+
+function isSuccessfulOutcome(point: Point) {
+  const status = getStatusKey(point);
+  return status === 'acquired' || status === 'public';
+}
+
+function scorePointForThesis(point: Point, thesis: string, tokens: string[]): ScoredPoint {
+  const text = pointText(point);
+  const thesisText = normalizeText(thesis);
+  const reasons: string[] = [];
+  let score = 0;
+
+  for (const tag of point.tags || []) {
+    const normalizedTag = normalizeText(tag).trim();
+    if (!normalizedTag) continue;
+
+    if (thesisText.includes(normalizedTag)) {
+      score += 7;
+      reasons.push(`tag: ${tag}`);
+      continue;
+    }
+
+    const tagTokens = tokenize(normalizedTag);
+    const overlap = tagTokens.filter((token) => tokens.includes(token));
+    if (overlap.length > 0) {
+      score += overlap.length * 3;
+      reasons.push(`related tag: ${tag}`);
+    }
+  }
+
+  const matchedTokens = tokens.filter((token) => text.includes(token));
+  if (matchedTokens.length > 0) {
+    score += matchedTokens.length;
+    reasons.push(`terms: ${matchedTokens.slice(0, 5).join(', ')}`);
+  }
+
+  if (point.stage === 'Growth') score += 1;
+  if (isSuccessfulOutcome(point)) score += 1.5;
+
+  return {
+    ...point,
+    score,
+    reasons: Array.from(new Set(reasons)).slice(0, 3),
+  };
+}
+
+function computeTagSignals(points: Point[], matches: ScoredPoint[]): {
+  topTags: TagStat[];
+  crowdedZones: SignalStat[];
+  whiteSpaces: SignalStat[];
+  riskZones: SignalStat[];
+} {
+  const totalByTag = new Map<string, { total: number; successful: number; inactive: number }>();
+  const matchedByTag = new Map<string, number>();
+
+  for (const point of points) {
+    for (const tag of point.tags || []) {
+      const stat = totalByTag.get(tag) || { total: 0, successful: 0, inactive: 0 };
+      stat.total += 1;
+      if (isSuccessfulOutcome(point)) stat.successful += 1;
+      if (getStatusKey(point) === 'inactive') stat.inactive += 1;
+      totalByTag.set(tag, stat);
+    }
+  }
+
+  for (const point of matches) {
+    for (const tag of point.tags || []) {
+      matchedByTag.set(tag, (matchedByTag.get(tag) || 0) + 1);
+    }
+  }
+
+  const topTags = Array.from(matchedByTag.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  const signals = Array.from(matchedByTag.entries()).map(([tag, matched]) => {
+    const totals = totalByTag.get(tag) || { total: matched, successful: 0, inactive: 0 };
+    return {
+      tag,
+      matched,
+      total: totals.total,
+      successful: totals.successful,
+      inactive: totals.inactive,
+      successRate: totals.total ? totals.successful / totals.total : 0,
+      inactiveRate: totals.total ? totals.inactive / totals.total : 0,
+    };
+  });
+
+  const crowdedZones = signals
+    .filter((signal) => signal.total >= 80 || signal.matched >= 12)
+    .sort((a, b) => b.matched * Math.log(b.total + 1) - a.matched * Math.log(a.total + 1))
+    .slice(0, 5);
+
+  const whiteSpaces = signals
+    .filter((signal) => signal.total <= 90 && signal.matched >= 2)
+    .sort((a, b) => (b.successRate + b.matched / 20) - (a.successRate + a.matched / 20))
+    .slice(0, 5);
+
+  const riskZones = signals
+    .filter((signal) => signal.total >= 10 && signal.inactiveRate >= 0.2)
+    .sort((a, b) => b.inactiveRate - a.inactiveRate)
+    .slice(0, 5);
+
+  return { topTags, crowdedZones, whiteSpaces, riskZones };
+}
+
+function buildAnalysis(points: Point[], thesis: string, minScore: number): ThesisAnalysis {
+  const tokens = tokenize(thesis);
+  const scored = points
+    .map((point) => scorePointForThesis(point, thesis, tokens))
+    .filter((point) => point.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  const matches = scored.filter((point) => point.score >= minScore).slice(0, 160);
+  const topComps = scored.slice(0, 10);
+  const tagSignals = computeTagSignals(points, matches);
+
+  const outcome = matches.reduce(
+    (acc, point) => {
+      const status = getStatusKey(point);
+      if (status === 'active') acc.active += 1;
+      if (status === 'acquired') acc.acquired += 1;
+      if (status === 'public') acc.public += 1;
+      if (status === 'inactive') acc.inactive += 1;
+      return acc;
+    },
+    { active: 0, acquired: 0, public: 0, inactive: 0 }
+  );
+
+  return {
+    tokens,
+    scored,
+    matches,
+    topComps,
+    ...tagSignals,
+    outcome,
+  };
+}
+
+function densityLabel(count: number) {
+  if (count >= 120) return 'Crowded category';
+  if (count >= 45) return 'Active but navigable';
+  if (count >= 12) return 'Emerging pocket';
+  return 'Sparse signal';
+}
+
+function fitScoreLabel(score: number) {
+  if (score >= 18) return 'High';
+  if (score >= 10) return 'Medium';
+  return 'Light';
+}
+
+function percent(value: number) {
+  return `${Math.round(value * 100)}%`;
 }
 
 export default function MapPage() {
   const [points, setPoints] = useState<Point[]>([]);
-  const [filteredPoints, setFilteredPoints] = useState<Point[]>([]);
-  const [highlightedPoints, setHighlightedPoints] = useState<Set<number>>(new Set());
-  const [hoveredPoint, setHoveredPoint] = useState<Point | null>(null);
-  const [textFilter, setTextFilter] = useState('');
-  const [selectedTags, setSelectedTags] = useState<Set<string>>(new Set());
-  const [allTags, setAllTags] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  
-  // Competitor analysis state
-  const [selectedStartup, setSelectedStartup] = useState<Point | null>(null);
-  const [showAnalysisModal, setShowAnalysisModal] = useState(false);
-  const [analysisLoading, setAnalysisLoading] = useState(false);
-  const [analysisProgress, setAnalysisProgress] = useState('');
-  const [analysisResults, setAnalysisResults] = useState<string | null>(null);
-  
-  // Performance optimizations
+  const [thesisDraft, setThesisDraft] = useState(THESIS_EXAMPLES[0]);
+  const [activeThesis, setActiveThesis] = useState(THESIS_EXAMPLES[0]);
+  const [minScore, setMinScore] = useState(5);
   const [zoom, setZoom] = useState(1);
-  const [controlledViewState, setControlledViewState] = useState<any>(null);
-  
-  // Visual enhancements
-  const [showTagConnections, setShowTagConnections] = useState(false);
-  const [colorMode, setColorMode] = useState<'stage' | 'cluster' | 'density'>('stage');  
-  const [clusterSummary, setClusterSummary] = useState<any>(null);
-  
-  // Form state
-  const [showForm, setShowForm] = useState(false);
-  const [formData, setFormData] = useState<StartupForm>({
-    name: '',
-    one_liner: '',
-    long_description: '',
-    tags: []
-  });
-  const [newTagInput, setNewTagInput] = useState('');
-  const [isSubmittingStartup, setIsSubmittingStartup] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('thesis');
+  const [showConnections, setShowConnections] = useState(true);
+  const [search, setSearch] = useState('');
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [selectedPoint, setSelectedPoint] = useState<ScoredPoint | Point | null>(null);
+  const [viewState, setViewState] = useState<any>(DEFAULT_VIEW_STATE);
+  const [insightTab, setInsightTab] = useState<InsightTab>('brief');
+  const [activeNav, setActiveNav] = useState<NavAction>('market');
+  const [hasAutoFocused, setHasAutoFocused] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [memoPreview, setMemoPreview] = useState('');
+  const [isMemoOpen, setIsMemoOpen] = useState(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const memoTextRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Color palettes
-  const clusterPalette: [number, number, number, number][] = [
-    [59, 130, 246, 255],   // Blue
-    [34, 197, 94, 255],    // Green  
-    [168, 85, 247, 255],   // Purple
-    [239, 68, 68, 255],    // Red
-    [251, 191, 36, 255],   // Yellow
-    [14, 165, 233, 255],   // Sky blue
-    [139, 69, 19, 255],    // Brown
-    [255, 20, 147, 255],   // Deep pink
-    [0, 191, 255, 255],    // Deep sky blue
-    [50, 205, 50, 255],    // Lime green
-    [255, 140, 0, 255],    // Dark orange
-    [147, 112, 219, 255],  // Medium purple
-    [220, 20, 60, 255],    // Crimson
-    [0, 206, 209, 255],    // Dark turquoise
-    [255, 215, 0, 255],    // Gold
-    [128, 0, 128, 255],    // Purple
-    [255, 69, 0, 255],     // Orange red
-    [46, 139, 87, 255],    // Sea green
-    [219, 112, 147, 255],  // Pale violet red
-    [30, 144, 255, 255]    // Dodger blue
-  ];
-
-  // Color schemes based on status
-  const getStatusColor = (point: Point): [number, number, number, number] => {
-    const status = point.status?.toLowerCase() || 'unknown';
-    switch (status) {
-      case 'new':
-        return [255, 255, 255, 255]; // White fill for new startups
-      case 'active':
-        return [34, 197, 94, 255]; // Green
-      case 'inactive':
-        return [156, 163, 175, 200]; // Gray
-      case 'acquired':
-        return [168, 85, 247, 255]; // Purple
-      case 'public':
-        return [59, 130, 246, 255]; // Blue
-      case 'dead':
-        return [239, 68, 68, 200]; // Red
-      default:
-        return [251, 191, 36, 255]; // Yellow/Orange for unknown
+  const notify = useCallback((message: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
     }
-  };
 
-  const getClusterColor = (point: Point): [number, number, number, number] => {
-    if (point.cluster_id === undefined || point.cluster_id === -1) {
-      return [156, 163, 175, 200]; // Gray for noise/unclustered
-    }
-    return clusterPalette[point.cluster_id % clusterPalette.length];
-  };
-
-  const getDensityColor = (point: Point): [number, number, number, number] => {
-    // Simple density based on local neighborhood - this could be enhanced
-    const localDensity = filteredPoints.filter(p => 
-      Math.sqrt((p.x - point.x) ** 2 + (p.y - point.y) ** 2) < 5
-    ).length;
-    
-    const intensity = Math.min(255, localDensity * 30);
-    return [intensity, 255 - intensity, 100, 255];
-  };
-
-  const getPointColor = (point: Point): [number, number, number, number] => {
-    switch (colorMode) {
-      case 'cluster':
-        return getClusterColor(point);
-      case 'density': 
-        return getDensityColor(point);
-      case 'stage':
-      default:
-        return getStatusColor(point);
-    }
-  };
-
-
-
-  // Fetch points and cluster summary on mount
-  useEffect(() => {
-    fetchPoints();
-    fetchClusterSummary();
+    setToast(message);
+    toastTimerRef.current = setTimeout(() => setToast(null), 2200);
   }, []);
 
-  const fetchPoints = async () => {
+  const fetchPoints = useCallback(async () => {
     try {
       setLoading(true);
-      const response = await fetch('http://localhost:8003/points');
-      if (!response.ok) throw new Error('Failed to fetch points');
-      
+      const response = await fetch(`${API_BASE_URL}/points`);
+      if (!response.ok) throw new Error('Failed to fetch YC company data');
+
       const rawData: Point[] = await response.json();
-      
-      // Scale up coordinates to spread nodes out more (2x spread instead of 3x)
-      const data = rawData.map(point => ({
+      const data = rawData.map((point) => ({
         ...point,
+        tags: point.tags || [],
         x: point.x * 2,
-        y: point.y * 2
+        y: point.y * 2,
       }));
-      
+
       setPoints(data);
-      setFilteredPoints(data);
-      
-      // Extract unique tags
-      const tags = new Set<string>();
-      data.forEach(point => point.tags?.forEach(tag => tags.add(tag)));
-      setAllTags(Array.from(tags).sort());
-      
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load data');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const fetchClusterSummary = async () => {
-    try {
-      const response = await fetch('http://localhost:8003/clusters/summary');
-      if (response.ok) {
-        const summary = await response.json();
-        setClusterSummary(summary);
-      }
-    } catch (err) {
-      console.warn('Failed to fetch cluster summary:', err);
-      setClusterSummary(null);
-    }
-  };
-
-  // Optimized filtering with performance limits
-  const displayPoints = useMemo(() => {
-    let filtered = points;
-    
-    // Text filter
-    if (textFilter) {
-      const query = textFilter.toLowerCase();
-      filtered = filtered.filter(point => 
-        point.name.toLowerCase().includes(query) ||
-        point.tags?.some((tag: string) => tag.toLowerCase().includes(query))
-      );
-    }
-    
-    // Tag filter  
-    if (selectedTags.size > 0) {
-      filtered = filtered.filter(point =>
-        point.tags?.some((tag: string) => selectedTags.has(tag))
-      );
-    }
-    
-    // Return all filtered points - no artificial limits
-    return filtered;
-  }, [points, textFilter, selectedTags, zoom]);
-  
-  // Update filtered points for stats
   useEffect(() => {
-    setFilteredPoints(displayPoints);
-  }, [displayPoints]);
+    fetchPoints();
+  }, [fetchPoints]);
 
-  // Generate tag connections
-  const tagConnections = useMemo(() => {
-    if (!showTagConnections || displayPoints.length < 2) return [];
-    
-    const connections: {source: Point, target: Point, sharedTags: string[]}[] = [];
-    const maxConnections = 100; // Limit for performance
-    
-    for (let i = 0; i < displayPoints.length && connections.length < maxConnections; i++) {
-      const point1 = displayPoints[i];
-      for (let j = i + 1; j < displayPoints.length && connections.length < maxConnections; j++) {
-        const point2 = displayPoints[j];
-        
-        // Find shared tags
-        const sharedTags = point1.tags?.filter(tag => point2.tags?.includes(tag)) || [];
-        
-        // Only connect if they share 2+ tags and are close enough
-        if (sharedTags.length >= 2) {
-          const distance = Math.sqrt(
-            Math.pow(point1.x - point2.x, 2) + Math.pow(point1.y - point2.y, 2)
-          );
-          if (distance < 30) { // Only connect nearby points
-            connections.push({source: point1, target: point2, sharedTags});
-          }
-        }
-      }
-    }
-    return connections;
-  }, [displayPoints, showTagConnections]);
-
-
-
-  const handlePointClick = useCallback(async (info: any) => {
-    if (!info.object) return;
-    
-    const point = info.object as Point;
-    const pointId = point.id;
-    
-    // If it's a new startup (status 'new'), show the analysis option
-    if (point.status === 'new') {
-      setSelectedStartup(point);
-      setShowAnalysisModal(true);
-      return;
-    }
-    
-    try {
-      const response = await fetch(`http://localhost:8003/neighbors?id=${pointId}&k=8`);
-      if (!response.ok) throw new Error('Failed to fetch neighbors');
-      
-      const neighbors: Neighbor[] = await response.json();
-      const neighborIds = new Set(neighbors.map(n => n.id));
-      neighborIds.add(pointId); // Include the clicked point
-      
-      setHighlightedPoints(neighborIds);
-      
-      // Clear highlights after 3 seconds
-      setTimeout(() => {
-        setHighlightedPoints(new Set());
-      }, 3000);
-    } catch (err) {
-      console.error('Error fetching neighbors:', err);
+  useEffect(() => () => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
     }
   }, []);
 
-  const handleTagToggle = (tag: string) => {
-    const newSelected = new Set(selectedTags);
-    if (newSelected.has(tag)) {
-      newSelected.delete(tag);
-    } else {
-      newSelected.add(tag);
-    }
-    setSelectedTags(newSelected);
-  };
-
-  const handleAddTag = () => {
-    if (newTagInput.trim() && !formData.tags.includes(newTagInput.trim())) {
-      setFormData(prev => ({
-        ...prev,
-        tags: [...prev.tags, newTagInput.trim()]
-      }));
-      setNewTagInput('');
-    }
-  };
-
-  const handleRemoveTag = (tagToRemove: string) => {
-    setFormData(prev => ({
-      ...prev,
-      tags: prev.tags.filter(tag => tag !== tagToRemove)
-    }));
-  };
-
-  const handleCompetitorAnalysis = async () => {
-    if (!selectedStartup) return;
-    
-    setAnalysisLoading(true);
-    setAnalysisProgress('Starting competitor analysis...');
-    
-    try {
-      const response = await fetch('http://localhost:8003/analyze', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          startup_id: selectedStartup.id,
-          startup_data: {
-            name: selectedStartup.name,
-            one_liner: selectedStartup.one_liner,
-            long_description: selectedStartup.long_description,
-            tags: selectedStartup.tags
-          }
-        }),
-      });
-      
-      if (!response.ok) throw new Error('Failed to start analysis');
-      
-      // Use Server-Sent Events to track progress
-      const eventSource = new EventSource(`http://localhost:8003/analysis-progress/${selectedStartup.id}`);
-      
-      eventSource.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        setAnalysisProgress(data.progress);
-        
-        if (data.completed) {
-          setAnalysisResults(data.results);
-          setAnalysisLoading(false);
-          eventSource.close();
-        }
-      };
-      
-      eventSource.onerror = () => {
-        setAnalysisProgress('Error during analysis');
-        setAnalysisLoading(false);
-        eventSource.close();
-      };
-      
-    } catch (err) {
-      console.error('Error starting analysis:', err);
-      setAnalysisProgress('Failed to start analysis');
-      setAnalysisLoading(false);
-    }
-  };
-
-  const handleSubmitStartup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsSubmittingStartup(true);
-    
-    try {
-      const response = await fetch('http://localhost:8003/locate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(formData),
-      });
-      
-      if (!response.ok) throw new Error('Failed to locate startup');
-      
-      const result = await response.json();
-      
-      // Scale coordinates to match the display (2x scaling like in fetchPoints)
-      const scaledX = result.x * 2;
-      const scaledY = result.y * 2;
-      
-      // Validate coordinates to prevent rendering issues
-      if (!isFinite(scaledX) || !isFinite(scaledY)) {
-        throw new Error('Invalid coordinates returned from server');
-      }
-      
-      const newPoint: Point = {
-        id: Date.now(),
-        name: formData.name,
-        x: scaledX,
-        y: scaledY,
-        tags: formData.tags,
-        one_liner: formData.one_liner,
-        long_description: formData.long_description,
-        status: 'new' // Special status for newly added startups
-      };
-      
-      console.log('Adding new point:', newPoint); // Debug log
-      
-      // Add the new point immediately to the points array
-      setPoints(prev => [...prev, newPoint]);
-      
-      // Highlight the new point immediately
-      setHighlightedPoints(new Set([newPoint.id]));
-      
-      // Zoom to fixed level 8.5 to show the new startup clearly
-      setTimeout(() => {
-        setControlledViewState({
-          target: [scaledX, scaledY, 0] as [number, number, number],
-          zoom: 8.5, // Fixed zoom level
-          minZoom: 0,
-          maxZoom: 12
-        });
-      }, 300);
-      
-      // Clear form and close modal
-      setFormData({ name: '', one_liner: '', long_description: '', tags: [] });
-      setShowForm(false);
-      
-      // Clear highlight after a few seconds
-      setTimeout(() => {
-        setHighlightedPoints(new Set());
-        // Clear controlled view state to return control to user
-        setControlledViewState(null);
-      }, 5000);
-      
-    } catch (err) {
-      console.error('Error submitting startup:', err);
-      const errorMessage = err instanceof Error ? err.message : 'Failed to add startup. Please try again.';
-      alert(errorMessage);
-    } finally {
-      setIsSubmittingStartup(false);
-      
-      // Reset controlled view state on error
-      setControlledViewState(null);
-    }
-  };
-
-  // Enhanced layers with colors, labels, and connections (memoized for performance)
-  const layers = useMemo(() => {
-    const layersArray: any[] = [];
-
-    // Tag connections layer (if enabled)
-    if (showTagConnections && tagConnections.length > 0) {
-      layersArray.push(
-      new LineLayer({
-        id: 'tag-connections',
-        data: tagConnections,
-        getSourcePosition: (d: any) => [d.source.x, d.source.y, -1],
-        getTargetPosition: (d: any) => [d.target.x, d.target.y, -1],
-        getColor: [100, 100, 100, 60], // Light gray, transparent
-        getWidth: 1,
-        pickable: false
-      })
-    );
-  }
-
-    // Main points layer - all points as colored circles
-    layersArray.push(
-    new ScatterplotLayer({
-      id: `main-points-${colorMode}`,
-      data: displayPoints,
-      getPosition: (d: Point) => [d.x, d.y, 0],
-
-      // --- KEY: size in pixels but scale slightly with zoom for visibility ---
-      radiusUnits: 'pixels',
-      getRadius: (d: Point) => {
-        // Base size in pixels that scales gently with zoom level
-        const baseSize = Math.max(3, Math.min(8, 2 + zoom * 0.8)); // Scale from 3px to 8px based on zoom
-        return highlightedPoints.has(d.id) ? baseSize * 1.2 : baseSize;
-      },
-      lineWidthUnits: 'pixels',
-      getLineWidth: (d: Point) => {
-        // Scale stroke width slightly with zoom for visibility
-        const baseStroke = Math.max(1, Math.min(2.5, 0.5 + zoom * 0.2));
-        if (d.status === 'new') return baseStroke;                 // outline for new
-        if (highlightedPoints.has(d.id)) return Math.max(1, baseStroke * 0.8);           // thinner outline when highlighted
-        return 0;                                            // no outline otherwise
-      },
-      lineWidthMinPixels: 1, // ensure visible when very thin
-
-      // Fill & stroke colors
-      getFillColor: (d: Point) => {
-        // Priority: highlighted > color mode (which handles 'new' status internally)
-        if (highlightedPoints.has(d.id)) return [255, 165, 0, 255]; // orange when highlighted
-        return getPointColor(d);
-      },
-      getLineColor: (d: Point) => {
-        if (d.status === 'new') return [255, 255, 0, 255];   // yellow ring for new
-        if (highlightedPoints.has(d.id)) return [255, 255, 255, 255];
-        return [0, 0, 0, 60]; // subtle dark outline
-      },
-
-      // Interactions
-      pickable: true,
-      onClick: handlePointClick as any,
-      onHover: (info: any) => setHoveredPoint(info.object || null),
-
-      stroked: true,
-      filled: true,
-
-      updateTriggers: {
-        getRadius: [zoom, highlightedPoints.size, points.length],
-        getFillColor: [highlightedPoints.size, points.length, colorMode, clusterSummary],
-        getLineColor: [highlightedPoints.size, points.length, colorMode],
-        getLineWidth: [zoom, highlightedPoints.size, points.length]
-      }
-    })
+  const analysis = useMemo(
+    () => buildAnalysis(points, activeThesis, minScore),
+    [points, activeThesis, minScore]
   );
 
-    return layersArray;
-  }, [displayPoints, highlightedPoints, hoveredPoint, zoom, showTagConnections, tagConnections, colorMode, clusterSummary]);
+  const matchedIds = useMemo(
+    () => new Set(analysis.matches.map((point) => point.id)),
+    [analysis.matches]
+  );
 
-  // Initial view state
-  const initialViewState = {
-    target: [0, 0, 0] as [number, number, number],
-    zoom: 1,
-    minZoom: 0,
-    maxZoom: 12
+  const scoreById = useMemo(() => {
+    const map = new Map<number, ScoredPoint>();
+    for (const point of analysis.scored) {
+      map.set(point.id, point);
+    }
+    return map;
+  }, [analysis.scored]);
+
+  const visiblePoints = useMemo(() => {
+    let filtered = points;
+
+    if (search.trim()) {
+      const query = normalizeText(search);
+      filtered = filtered.filter((point) => pointText(point).includes(query));
+    }
+
+    if (selectedTag) {
+      filtered = filtered.filter((point) => point.tags?.includes(selectedTag));
+    }
+
+    return filtered;
+  }, [points, search, selectedTag]);
+
+  const visibleTopTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const point of points) {
+      for (const tag of point.tags || []) {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+
+    return Array.from(counts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 18);
+  }, [points]);
+
+  const matchCenter = useMemo(() => {
+    const matches = analysis.matches.slice(0, 40);
+    if (!matches.length) return null;
+
+    return {
+      x: matches.reduce((sum, point) => sum + point.x, 0) / matches.length,
+      y: matches.reduce((sum, point) => sum + point.y, 0) / matches.length,
+    };
+  }, [analysis.matches]);
+
+  const connectionData = useMemo(() => {
+    if (!showConnections || !matchCenter) return [];
+
+    return analysis.topComps.slice(0, 12).map((point) => ({
+      source: matchCenter,
+      target: point,
+    }));
+  }, [analysis.topComps, matchCenter, showConnections]);
+
+  const diligenceQuestions = useMemo(() => {
+    const primaryTag = analysis.topTags[0]?.tag || 'this market';
+    const secondTag = analysis.topTags[1]?.tag || 'the wedge';
+    const crowdedTag = analysis.crowdedZones[0]?.tag || primaryTag;
+    const riskTag = analysis.riskZones[0]?.tag || primaryTag;
+
+    return [
+      `What budget owner has urgent pull for ${primaryTag}, and what existing line item does this replace?`,
+      `Which workflow is the narrow initial wedge before expanding into ${secondTag}?`,
+      `Why will this company win distribution if ${crowdedTag} already has visible startup density?`,
+      `What failure mode explains the ${riskTag} inactive rate, and what is structurally different now?`,
+      'Which proof point would make this investable within 30 days: usage depth, paid pilots, revenue, or founder-market evidence?',
+    ];
+  }, [analysis.crowdedZones, analysis.riskZones, analysis.topTags]);
+
+  const exitSignal = analysis.outcome.acquired + analysis.outcome.public;
+  const selectedScoredPoint = selectedPoint && 'score' in selectedPoint ? selectedPoint : null;
+
+  useEffect(() => {
+    if (!matchCenter || hasAutoFocused) return;
+
+    setViewState({
+      target: [matchCenter.x, matchCenter.y, 0] as [number, number, number],
+      zoom: 3.8,
+      minZoom: 0,
+      maxZoom: 12,
+    });
+    setHasAutoFocused(true);
+  }, [hasAutoFocused, matchCenter]);
+
+  const focusThesis = useCallback(() => {
+    if (!matchCenter) {
+      notify('No matched companies to focus yet');
+      return;
+    }
+
+    setViewState({
+      target: [matchCenter.x, matchCenter.y, 0] as [number, number, number],
+      zoom: 3.8,
+      minZoom: 0,
+      maxZoom: 12,
+    });
+    notify('Focused on the highest-fit cluster');
+  }, [matchCenter, notify]);
+
+  const runThesis = useCallback(() => {
+    const nextThesis = thesisDraft.trim() || THESIS_EXAMPLES[0];
+    setActiveThesis(nextThesis);
+    setSelectedPoint(null);
+    setSelectedTag(null);
+    setSearch('');
+    setViewMode('thesis');
+    setInsightTab('brief');
+    setActiveNav('market');
+    setHasAutoFocused(false);
+    notify('Thesis remapped');
+  }, [notify, thesisDraft]);
+
+  const applyExample = useCallback((example: string) => {
+    setThesisDraft(example);
+    setActiveThesis(example);
+    setSelectedPoint(null);
+    setSelectedTag(null);
+    setSearch('');
+    setViewMode('thesis');
+    setInsightTab('brief');
+    setActiveNav('market');
+    setHasAutoFocused(false);
+    notify('Example thesis mapped');
+  }, [notify]);
+
+  const buildMemoText = useCallback(() => {
+    const toRows = (rows: string[]) => rows.length ? rows.join('\n') : '- No strong signal above the current threshold.';
+    const topComps = analysis.topComps.slice(0, 6).map((point, index) => (
+      `${index + 1}. ${point.name} (${fitScoreLabel(point.score)}, ${point.score.toFixed(1)}) - ${point.one_liner || 'No one-liner available'}`
+    ));
+    const crowded = analysis.crowdedZones.slice(0, 5).map((signal) => (
+      `- ${signal.tag}: ${signal.matched} thesis matches, ${signal.total} total, ${percent(signal.successRate)} acquired/public`
+    ));
+    const whitespace = analysis.whiteSpaces.slice(0, 5).map((signal) => (
+      `- ${signal.tag}: ${signal.matched} matches, ${signal.total} total, ${percent(signal.successRate)} acquired/public`
+    ));
+    const risks = analysis.riskZones.slice(0, 5).map((signal) => (
+      `- ${signal.tag}: ${percent(signal.inactiveRate)} inactive across ${signal.total} companies`
+    ));
+
+    return [
+      '# Venture Thesis Memo',
+      '',
+      `Thesis: ${activeThesis}`,
+      '',
+      '## Snapshot',
+      `- Matched companies: ${analysis.matches.length}`,
+      `- Active companies: ${analysis.outcome.active}`,
+      `- Acquired or public: ${exitSignal}`,
+      `- Density read: ${densityLabel(analysis.matches.length)}`,
+      selectedScoredPoint ? `- Selected company: ${selectedScoredPoint.name}` : null,
+      '',
+      '## Top Comps',
+      toRows(topComps),
+      '',
+      '## Crowded Zones',
+      toRows(crowded),
+      '',
+      '## White-Space Hints',
+      toRows(whitespace),
+      '',
+      '## Failure Watchlist',
+      toRows(risks),
+      '',
+      '## Diligence Questions',
+      ...diligenceQuestions.map((question, index) => `${index + 1}. ${question}`),
+      '',
+    ].filter((line): line is string => line !== null).join('\n');
+  }, [activeThesis, analysis, diligenceQuestions, exitSignal, selectedScoredPoint]);
+
+  const downloadMemo = useCallback((memo: string) => {
+    const blob = new Blob([memo], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `venture-thesis-memo-${Date.now()}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }, []);
+
+  const exportMemo = useCallback(() => {
+    const memo = buildMemoText();
+    setMemoPreview(memo);
+    setIsMemoOpen(true);
+    notify('Memo preview opened');
+  }, [buildMemoText, notify]);
+
+  const copyMemo = useCallback(async () => {
+    const memoField = memoTextRef.current;
+
+    if (memoField) {
+      memoField.focus();
+      memoField.select();
+    }
+
+    try {
+      const copied = document.execCommand('copy');
+      if (!copied && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(memoPreview);
+      }
+      notify('Memo copied to clipboard');
+    } catch {
+      notify('Memo selected for copying');
+    }
+  }, [memoPreview, notify]);
+
+  const handleNavAction = useCallback((action: NavAction) => {
+    setActiveNav(action);
+
+    if (action === 'solutions') {
+      setInsightTab('brief');
+      setViewMode('thesis');
+      notify('Brief view opened');
+      return;
+    }
+
+    if (action === 'market') {
+      setViewMode('thesis');
+      focusThesis();
+      return;
+    }
+
+    if (action === 'comps') {
+      setInsightTab('comps');
+      notify('Top comps opened');
+      return;
+    }
+
+    setInsightTab('questions');
+    notify('Diligence questions opened');
+  }, [focusThesis, notify]);
+
+  const getPointColor = (point: Point): [number, number, number, number] => {
+    const scored = scoreById.get(point.id);
+    const isMatch = matchedIds.has(point.id);
+    const isSelected = selectedPoint?.id === point.id;
+
+    if (isSelected) return [18, 10, 9, 255];
+
+    if (viewMode === 'outcome') {
+      return STATUS_COLORS[getStatusKey(point)] || STATUS_COLORS.unknown;
+    }
+
+    if (isMatch && scored) {
+      if (scored.score >= 18) return [205, 34, 31, 255];
+      if (scored.score >= 10) return [238, 92, 72, 235];
+      return [255, 151, 128, 210];
+    }
+
+    return [126, 103, 96, 46];
   };
 
-  // Debounced zoom handler for better performance
-  const handleViewStateChange = useCallback(({viewState: newViewState}: any) => {
-    // Use setTimeout to avoid setState during render
+  const layers = useMemo(() => {
+    const mapLayers: any[] = [];
+
+    if (connectionData.length) {
+      mapLayers.push(new LineLayer({
+        id: 'thesis-connections',
+        data: connectionData,
+        getSourcePosition: (d: any) => [d.source.x, d.source.y, -1],
+        getTargetPosition: (d: any) => [d.target.x, d.target.y, -1],
+        getColor: [205, 34, 31, 72],
+        getWidth: 1.1,
+        widthUnits: 'pixels',
+        pickable: false,
+      }));
+    }
+
+    mapLayers.push(new ScatterplotLayer({
+      id: `venture-points-${viewMode}-${activeThesis}`,
+      data: visiblePoints,
+      getPosition: (point: Point) => [point.x, point.y, 0],
+      radiusUnits: 'pixels',
+      getRadius: (point: Point) => {
+        const scored = scoreById.get(point.id);
+        const base = Math.max(1.8, Math.min(6, 2 + zoom * 0.62));
+        if (selectedPoint?.id === point.id) return base * 2.2;
+        if (scored && matchedIds.has(point.id)) return base + Math.min(6, scored.score / 4);
+        return base;
+      },
+      getFillColor: getPointColor,
+      getLineColor: (point: Point) => selectedPoint?.id === point.id ? [255, 255, 255, 255] : [255, 255, 255, 60],
+      getLineWidth: (point: Point) => selectedPoint?.id === point.id ? 2 : 0,
+      lineWidthUnits: 'pixels',
+      pickable: true,
+      stroked: true,
+      filled: true,
+      onClick: (info: any) => {
+        if (!info.object) return;
+        setSelectedPoint(scoreById.get(info.object.id) || info.object);
+        setInsightTab('brief');
+        setActiveNav('solutions');
+        notify(`${info.object.name} selected`);
+      },
+      updateTriggers: {
+        getRadius: [zoom, matchedIds.size, selectedPoint?.id, activeThesis],
+        getFillColor: [viewMode, matchedIds.size, selectedPoint?.id, activeThesis],
+        getLineColor: [selectedPoint?.id],
+      },
+    }));
+
+    return mapLayers;
+  }, [
+    activeThesis,
+    connectionData,
+    matchedIds,
+    notify,
+    scoreById,
+    selectedPoint,
+    viewMode,
+    visiblePoints,
+    zoom,
+  ]);
+
+  const handleViewStateChange = useCallback(({ viewState: nextViewState }: any) => {
     setTimeout(() => {
-      // Round zoom to reduce update frequency
-      const roundedZoom = Math.round(newViewState.zoom * 4) / 4; // Quarter-step rounding
-      setZoom(roundedZoom);
-      
-      // Clear controlled view state once user starts interacting
-      if (controlledViewState) {
-        setControlledViewState(null);
-      }
+      setViewState(nextViewState);
+      setZoom(Math.round(nextViewState.zoom * 4) / 4);
     }, 0);
-    
-    return newViewState;
-  }, [controlledViewState]);
+
+    return nextViewState;
+  }, []);
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen">
-        <div className="text-xl">Loading startup map...</div>
+      <div className="flex h-screen items-center justify-center bg-[#fff7f4] text-[#241b1b]">
+        <div className="rounded-full border border-[#eadbd6] bg-white/80 px-5 py-3 text-sm text-[#8f7770] shadow-sm">
+          Loading venture map
+        </div>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="flex items-center justify-center h-screen">
-        <div className="text-xl text-red-600">Error: {error}</div>
-        <button 
-          onClick={fetchPoints}
-          className="ml-4 px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
-        >
-          Retry
-        </button>
+      <div className="flex h-screen items-center justify-center bg-[#fff7f4] text-[#241b1b]">
+        <div className="w-full max-w-md rounded-[22px] border border-[#f0d5ce] bg-white/85 p-8 shadow-sm">
+          <h1 className="mb-2 text-2xl font-normal">Could not load the dataset</h1>
+          <p className="mb-5 text-sm leading-6 text-[#806b64]">{error}</p>
+          <button
+            onClick={fetchPoints}
+            className="rounded-full bg-[#221918] px-5 py-2.5 text-sm font-medium text-white"
+          >
+            Retry
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-screen">
-      {/* Main Map */}
-      <div className="flex-1 relative">
-        <DeckGL
-          views={new OrthographicView()}
-          viewState={controlledViewState || undefined}
-          initialViewState={initialViewState}
-          controller={{
-            doubleClickZoom: false, // Disable for performance
-            touchRotate: false // Disable for performance
-          }}
-          layers={layers}
-          onViewStateChange={handleViewStateChange}
-          // Enhanced tooltip with status info
-          getTooltip={({ object }) => 
-            object && zoom > 1 && {
-              html: `
-                <div class="bg-black text-white p-3 rounded shadow-lg max-w-sm text-xs">
-                  <div class="flex items-center gap-2 mb-2">
-                    <div>
-                      <div class="font-bold text-sm">${object.name}</div>
-                      <div class="text-gray-300">${object.one_liner || ''}</div>
-                    </div>
-                  </div>
-                  ${object.long_description ? `<div class="text-gray-200 mb-2 text-xs leading-relaxed">${object.long_description.substring(0, 200)}${object.long_description.length > 200 ? '...' : ''}</div>` : ''}
-                  <div class="flex gap-2 text-xs mb-2">
-                    ${object.status ? `<span class="text-gray-400">Status:</span> <span class="text-white">${object.status}</span>` : ''}
-                    ${object.batch ? `<span class="text-gray-400">Batch:</span> <span class="text-white">${object.batch}</span>` : ''}
-                    ${object.cluster_id !== undefined && object.cluster_id !== -1 ? `<span class="text-gray-400">Cluster:</span> <span class="text-white">C${object.cluster_id}</span>` : ''}
-                  </div>
-                  <div class="mt-2">
-                    ${object.tags?.slice(0, 4).map((tag: string) => 
-                      `<span class="inline-block bg-blue-600 px-2 py-1 rounded mr-1 mt-1">${tag}</span>`
-                    ).join('') || ''}
-                  </div>
-                </div>
-              `
-            }
-          }
-          // Enhanced performance optimizations
-          useDevicePixels={false} // Better performance on high-DPI displays
-          debug={false} // Disable debug mode for better performance
-          getCursor={({isDragging}) => isDragging ? 'grabbing' : 'grab'}
-          style={{ position: 'absolute', width: '100%', height: '100%', cursor: 'grab' }}
-        />
+    <div className="h-screen overflow-hidden bg-[#fff7f4] text-[#241b1b]">
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-0 h-[420px] bg-[linear-gradient(180deg,#fffaf8_0%,#fff7f4_54%,#ffe8df_100%)]" />
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-0 h-[45vh] bg-[radial-gradient(circle_at_50%_0%,rgba(255,210,198,0.78),rgba(205,34,31,0.18)_46%,rgba(121,20,18,0.52)_100%)]" />
 
-
-
-
-
-        {/* Performance Info */}
-        <div className="absolute top-4 left-4 bg-black bg-opacity-75 text-white px-3 py-2 rounded text-sm z-10">
-          Showing {displayPoints.length} of {points.length} startups
-        </div>
-
-        {/* Visual Controls */}
-        <div className="absolute top-4 left-1/2 transform -translate-x-1/2 bg-black bg-opacity-75 text-white px-4 py-2 rounded text-sm z-10 flex gap-4">
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showTagConnections}
-              onChange={(e) => setShowTagConnections(e.target.checked)}
-              className="rounded"
-            />
-            <span>Tag Connections</span>
-          </label>
-        </div>
-
-        {/* Add Startup Button */}
-        <button
-          onClick={() => setShowForm(!showForm)}
-          className="absolute top-4 right-4 px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 shadow-lg z-10"
+      <header className="relative z-20 flex h-[76px] items-center justify-center">
+        <motion.div
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35 }}
+          className="flex items-center gap-2 rounded-full border border-[#eadbd6] bg-white/72 px-3 py-2 text-sm text-[#776761] shadow-[0_18px_60px_rgba(80,36,28,0.08)] backdrop-blur-xl"
         >
-          + Add My Startup
-        </button>
-      </div>
+          {NAV_ITEMS.map((item) => (
+            <motion.button
+              key={item.key}
+              type="button"
+              onClick={() => handleNavAction(item.key)}
+              className={`rounded-full px-4 py-2 transition ${
+                activeNav === item.key
+                  ? 'bg-white text-[#241b1b] shadow-sm'
+                  : 'text-[#776761] hover:bg-white/55 hover:text-[#241b1b]'
+              }`}
+              {...BUTTON_MOTION}
+            >
+              {item.label}
+            </motion.button>
+          ))}
+          <motion.button
+            type="button"
+            onClick={exportMemo}
+            className="rounded-full bg-[#241b1b] px-5 py-2.5 font-medium text-white shadow-sm transition hover:bg-[#3a2b2a]"
+            {...BUTTON_MOTION}
+          >
+            Export memo
+          </motion.button>
+        </motion.div>
+      </header>
 
-      {/* Sidebar */}
-      <div className="w-80 bg-gray-50 p-4 overflow-y-auto">
-        <h2 className="text-xl font-bold mb-4">Filter Startups</h2>
-        
-        {/* Text Filter */}
-        <div className="mb-4">
-          <label className="block text-sm font-medium mb-2">Search</label>
-          <input
-            type="text"
-            value={textFilter}
-            onChange={(e) => setTextFilter(e.target.value)}
-            placeholder="Search names or tags..."
-            className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500"
-          />
-        </div>
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: -8, x: '-50%' }}
+            animate={{ opacity: 1, y: 0, x: '-50%' }}
+            exit={{ opacity: 0, y: -8, x: '-50%' }}
+            transition={{ duration: 0.18 }}
+            className="pointer-events-none fixed left-1/2 top-[86px] z-50 rounded-full border border-[#eadbd6] bg-[#241b1b] px-4 py-2 text-sm text-white shadow-[0_18px_50px_rgba(80,36,28,0.18)]"
+          >
+            {toast}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-        {/* Tag Filters */}
-        <div className="mb-4">
-          <label className="block text-sm font-medium mb-2">Tags</label>
-          <div className="max-h-64 overflow-y-auto">
-            {allTags.map(tag => (
-              <label key={tag} className="flex items-center mb-2">
-                <input
-                  type="checkbox"
-                  checked={selectedTags.has(tag)}
-                  onChange={() => handleTagToggle(tag)}
-                  className="mr-2"
-                />
-                <span className="text-sm">{tag}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-
-        {/* Color Mode Toggle */}
-        <div className="mb-6">
-          <h3 className="text-sm font-medium mb-3">Color Mode</h3>
-          <div className="flex gap-2 mb-4">
-            {(['stage', 'cluster', 'density'] as const).map(mode => (
-              <button
-                key={mode}
-                onClick={() => setColorMode(mode)}
-                className={`px-3 py-1 text-xs rounded-full transition-colors ${
-                  colorMode === mode
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
-                }`}
-              >
-                {mode.charAt(0).toUpperCase() + mode.slice(1)}
-              </button>
-            ))}
-          </div>
-
-          {/* Dynamic Legend */}
-          {colorMode === 'stage' && (
-            <div className="space-y-1 text-xs">
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-white border-2 border-yellow-400"></div>
-                <span>New</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-green-500"></div>
-                <span>Active</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-gray-400"></div>
-                <span>Inactive</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-purple-500"></div>
-                <span>Acquired</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-blue-500"></div>
-                <span>Public</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-red-500"></div>
-                <span>Dead</span>
-              </div>
-            </div>
-          )}
-
-          {colorMode === 'cluster' && clusterSummary && (
-            <div className="space-y-1 text-xs">
-              <div className="text-gray-600 mb-2">
-                {clusterSummary.num_clusters} clusters • {Math.round(clusterSummary.clustering_rate * 100)}% clustered
-              </div>
-              {clusterPalette.slice(0, Math.min(10, clusterSummary.num_clusters)).map((color, i) => (
-                <div key={i} className="flex items-center gap-2">
-                  <div 
-                    className="w-3 h-3 rounded-full"
-                    style={{backgroundColor: `rgb(${color[0]}, ${color[1]}, ${color[2]})`}}
-                  ></div>
-                  <span>C{i}</span>
+      <AnimatePresence>
+        {isMemoOpen && (
+          <motion.div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-[#241b1b]/28 px-5 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+          >
+            <motion.div
+              className="flex max-h-[78vh] w-full max-w-3xl flex-col overflow-hidden rounded-[30px] border border-[#eadbd6] bg-[#fffaf8] shadow-[0_32px_90px_rgba(36,27,27,0.22)]"
+              initial={{ opacity: 0, y: 18, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.98 }}
+              transition={{ duration: 0.22 }}
+            >
+              <div className="flex items-center justify-between gap-4 border-b border-[#f0e3df] px-6 py-5">
+                <div>
+                  <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-[#c62924]">Exported memo</p>
+                  <h2 className="mt-1 text-2xl font-light text-[#241b1b]">Investment brief preview</h2>
                 </div>
-              ))}
-              {clusterSummary.noise_count > 0 && (
                 <div className="flex items-center gap-2">
-                  <div className="w-3 h-3 rounded-full bg-gray-400"></div>
-                  <span>Noise ({clusterSummary.noise_count})</span>
-                </div>
-              )}
-            </div>
-          )}
-
-          {colorMode === 'cluster' && !clusterSummary && (
-            <div className="text-xs text-gray-500">
-              No clustering data. Run <code>python cluster_embeddings.py</code> first.
-            </div>
-          )}
-
-          {colorMode === 'density' && (
-            <div className="space-y-1 text-xs">
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-red-500"></div>
-                <span>High density</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-yellow-500"></div>
-                <span>Medium density</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 rounded-full bg-green-500"></div>
-                <span>Low density</span>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Stats */}
-        <div className="text-sm text-gray-600">
-          Showing {filteredPoints.length} of {points.length} startups
-        </div>
-      </div>
-
-      {/* Add Startup Form Modal */}
-      {showForm && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white p-6 rounded-lg max-w-md w-full max-h-[80vh] overflow-y-auto">
-            <h3 className="text-lg font-bold mb-4">Add Your Startup</h3>
-            
-            <form onSubmit={handleSubmitStartup}>
-              <div className="mb-4">
-                <label className="block text-sm font-medium mb-2">Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={formData.name}
-                  onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
-                  className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-
-              <div className="mb-4">
-                <label className="block text-sm font-medium mb-2">One-liner *</label>
-                <input
-                  type="text"
-                  required
-                  value={formData.one_liner}
-                  onChange={(e) => setFormData(prev => ({ ...prev, one_liner: e.target.value }))}
-                  className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-
-              <div className="mb-4">
-                <label className="block text-sm font-medium mb-2">Description *</label>
-                <textarea
-                  required
-                  rows={3}
-                  value={formData.long_description}
-                  onChange={(e) => setFormData(prev => ({ ...prev, long_description: e.target.value }))}
-                  className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-
-              <div className="mb-4">
-                <label className="block text-sm font-medium mb-2">Tags</label>
-                <div className="flex mb-2">
-                  <input
-                    type="text"
-                    value={newTagInput}
-                    onChange={(e) => setNewTagInput(e.target.value)}
-                    placeholder="Add a tag..."
-                    className="flex-1 px-3 py-2 border border-gray-300 rounded-l focus:ring-2 focus:ring-blue-500"
-                    onKeyPress={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddTag())}
-                  />
-                  <button
+                  <motion.button
                     type="button"
-                    onClick={handleAddTag}
-                    className="px-4 py-2 bg-blue-500 text-white rounded-r hover:bg-blue-600"
+                    onClick={() => {
+                      downloadMemo(memoPreview);
+                      notify('Memo download started');
+                    }}
+                    className="rounded-full bg-[#d72721] px-4 py-2 text-sm font-medium text-white shadow-[0_12px_28px_rgba(215,39,33,0.20)] transition hover:bg-[#bd211c]"
+                    {...BUTTON_MOTION}
                   >
-                    Add
-                  </button>
+                    Download
+                  </motion.button>
+                  <motion.button
+                    type="button"
+                    onClick={copyMemo}
+                    className="rounded-full border border-[#eadbd6] bg-white px-4 py-2 text-sm font-medium text-[#2b2422] transition hover:border-[#d7372f]"
+                    {...BUTTON_MOTION}
+                  >
+                    Copy
+                  </motion.button>
+                  <motion.button
+                    type="button"
+                    onClick={() => setIsMemoOpen(false)}
+                    className="rounded-full border border-[#eadbd6] bg-white px-4 py-2 text-sm font-medium text-[#2b2422] transition hover:border-[#d7372f]"
+                    {...BUTTON_MOTION}
+                  >
+                    Close
+                  </motion.button>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {formData.tags.map(tag => (
-                    <span key={tag} className="inline-flex items-center bg-blue-100 text-blue-800 px-2 py-1 rounded text-sm">
-                      {tag}
-                      <button
+              </div>
+              <textarea
+                ref={memoTextRef}
+                readOnly
+                value={memoPreview}
+                className="clean-scroll flex-1 resize-none overflow-auto border-0 bg-transparent px-6 py-5 text-[13px] font-light leading-6 text-[#4f423e] outline-none"
+              />
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <main className="relative z-10 mx-auto flex h-[calc(100vh-76px)] max-w-[1680px] flex-col px-5 pb-5 2xl:px-8 2xl:pb-8">
+        <section className="grid min-h-[160px] grid-cols-[minmax(0,1fr)_340px] gap-6 pb-5 pt-1 2xl:min-h-[190px] 2xl:grid-cols-[minmax(0,1fr)_430px] 2xl:gap-8 2xl:pb-7">
+          <div className="flex flex-col justify-end">
+            <p className="mb-3 text-[12px] font-medium uppercase tracking-[0.22em] text-[#c62924] 2xl:mb-4">Venture Thesis Map</p>
+            <h1 className="max-w-[930px] text-[50px] font-light leading-[0.98] tracking-normal text-[#2b2422] 2xl:text-[64px]">
+              Map conviction before the Monday partner meeting.
+            </h1>
+          </div>
+
+          <div className="flex items-end">
+            <p className="max-w-[420px] text-[16px] font-light leading-7 text-[#5f504b] 2xl:text-[19px] 2xl:leading-8">
+              Turn a thesis into comps, market density, white-space hints, and diligence questions without digging through a database.
+            </p>
+          </div>
+        </section>
+
+        <section className="grid min-h-0 flex-1 grid-cols-[290px_minmax(420px,1fr)_330px] gap-4 2xl:grid-cols-[330px_minmax(620px,1fr)_390px] 2xl:gap-6">
+          <aside className="min-h-0 overflow-hidden rounded-[30px] border border-[#eadbd6] bg-white/82 shadow-[0_24px_70px_rgba(86,36,26,0.08)] backdrop-blur-xl">
+            <div className="flex h-full flex-col">
+              <div className="border-b border-[#f0e3df] px-6 py-5">
+                <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-[#c62924]">Thesis builder</p>
+                <h2 className="mt-2 text-[22px] font-light leading-7 2xl:text-[25px] 2xl:leading-8">Define the market you want to pressure-test.</h2>
+              </div>
+
+              <div className="clean-scroll flex-1 overflow-y-auto px-6 py-5">
+                <label className="mb-2 block text-sm text-[#65554f]">Investment thesis</label>
+                <textarea
+                  value={thesisDraft}
+                  onChange={(event) => setThesisDraft(event.target.value)}
+                  rows={4}
+                  className="w-full resize-none rounded-[20px] border border-[#ecdcd7] bg-[#fffaf8] px-4 py-3 text-[15px] font-light leading-7 outline-none transition focus:border-[#d7372f] focus:bg-white"
+                />
+
+                <div className="mt-4 space-y-2">
+                  {THESIS_EXAMPLES.map((example) => (
+                    <motion.button
+                      key={example}
+                      type="button"
+                      onClick={() => applyExample(example)}
+                      className="w-full rounded-full border border-[#f0e0db] bg-white px-4 py-2.5 text-left text-[13px] leading-5 text-[#65554f] transition hover:border-[#e13a31] hover:text-[#2b2422]"
+                      {...BUTTON_MOTION}
+                    >
+                      {example}
+                    </motion.button>
+                  ))}
+                </div>
+
+                <div className="mt-5 grid grid-cols-[1fr_auto] gap-2">
+                  <motion.button
+                    type="button"
+                    onClick={runThesis}
+                    className="rounded-full bg-[#d72721] px-5 py-3 text-sm font-medium text-white shadow-[0_12px_28px_rgba(215,39,33,0.22)] transition hover:bg-[#bd211c]"
+                    {...BUTTON_MOTION}
+                  >
+                    Map thesis
+                  </motion.button>
+                  <motion.button
+                    type="button"
+                    onClick={focusThesis}
+                    disabled={!matchCenter}
+                    className="rounded-full border border-[#eadbd6] bg-white px-5 py-3 text-sm font-medium text-[#2b2422] transition hover:border-[#d7372f] disabled:cursor-not-allowed disabled:text-[#c8b9b4]"
+                    {...BUTTON_MOTION}
+                  >
+                    Focus
+                  </motion.button>
+                </div>
+
+                <div className="my-6 h-px bg-[#f0e3df]" />
+
+                <div className="space-y-4">
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-sm">
+                      <span className="text-[#65554f]">Minimum fit score</span>
+                      <span className="tabular-nums text-[#c62924]">{minScore}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="2"
+                      max="14"
+                      value={minScore}
+                      onChange={(event) => setMinScore(Number(event.target.value))}
+                      className="accent-[#d72721]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 rounded-full border border-[#eadbd6] bg-[#fffaf8] p-1">
+                    {(['thesis', 'outcome'] as ViewMode[]).map((mode) => (
+                      <motion.button
+                        key={mode}
                         type="button"
-                        onClick={() => handleRemoveTag(tag)}
-                        className="ml-1 text-blue-600 hover:text-blue-800"
+                        onClick={() => {
+                          setViewMode(mode);
+                          setActiveNav('market');
+                          notify(mode === 'thesis' ? 'Thesis fit view opened' : 'Outcome view opened');
+                        }}
+                        className={`rounded-full px-4 py-2.5 text-sm transition ${
+                          viewMode === mode
+                            ? 'bg-[#241b1b] text-white shadow-sm'
+                            : 'text-[#6d5c56] hover:text-[#241b1b]'
+                        }`}
+                        {...BUTTON_MOTION}
                       >
-                        ×
-                      </button>
-                    </span>
+                        {mode === 'thesis' ? 'Thesis fit' : 'Outcomes'}
+                      </motion.button>
+                    ))}
+                  </div>
+
+                  <label className="flex items-center gap-3 rounded-full border border-[#f0e0db] bg-white px-4 py-3 text-sm text-[#65554f]">
+                    <input
+                      type="checkbox"
+                      checked={showConnections}
+                      onChange={(event) => {
+                        setShowConnections(event.target.checked);
+                        notify(event.target.checked ? 'Centroid links enabled' : 'Centroid links hidden');
+                      }}
+                      className="accent-[#d72721]"
+                    />
+                    Draw centroid links
+                  </label>
+                </div>
+
+                <div className="my-6 h-px bg-[#f0e3df]" />
+
+                <label className="mb-2 block text-sm text-[#65554f]">Search</label>
+                <input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Stripe, healthcare, API..."
+                  className="w-full rounded-full border border-[#ecdcd7] bg-white px-4 py-3 text-sm outline-none transition placeholder:text-[#b8a8a3] focus:border-[#d7372f]"
+                />
+
+                <div className="mt-5">
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="text-sm text-[#65554f]">Top sectors</span>
+                    {selectedTag && (
+                      <motion.button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTag(null);
+                          notify('Sector filter cleared');
+                        }}
+                        className="text-sm font-medium text-[#c62924]"
+                        {...BUTTON_MOTION}
+                      >
+                        Clear
+                      </motion.button>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {visibleTopTags.map((tag) => (
+                      <motion.button
+                        key={tag.tag}
+                        type="button"
+                        onClick={() => {
+                          const isClearing = tag.tag === selectedTag;
+                          setSelectedTag(isClearing ? null : tag.tag);
+                          notify(isClearing ? 'Sector filter cleared' : `${tag.tag} sector selected`);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-full px-4 py-2.5 text-left text-sm transition ${
+                          selectedTag === tag.tag
+                            ? 'bg-[#ffe8df] text-[#92221d]'
+                            : 'bg-white text-[#5f504b] hover:bg-[#fff0ec]'
+                        }`}
+                        {...BUTTON_MOTION}
+                      >
+                        <span className="truncate pr-3">{tag.tag}</span>
+                        <span className="tabular-nums text-[#b19d96]">{tag.count}</span>
+                      </motion.button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          <section className="min-h-0 overflow-hidden rounded-[34px] border border-[#eadbd6] bg-white/78 p-4 shadow-[0_30px_80px_rgba(86,36,26,0.10)] backdrop-blur-xl">
+            <div className="relative h-full overflow-hidden rounded-[26px] bg-[linear-gradient(180deg,#fffaf8_0%,#fff3ef_54%,#ffd7cc_100%)]">
+              <DeckGL
+                views={new OrthographicView()}
+                viewState={viewState}
+                controller={{ doubleClickZoom: false, touchRotate: false }}
+                layers={layers}
+                onViewStateChange={handleViewStateChange}
+                getTooltip={({ object }) => {
+                  if (!object) return null;
+                  const scored = scoreById.get(object.id);
+                  return {
+                    text: [
+                      object.name,
+                      object.one_liner || '',
+                      scored ? `Fit: ${fitScoreLabel(scored.score)} (${scored.score.toFixed(1)})` : '',
+                      object.tags?.slice(0, 5).join(', ') || '',
+                    ].filter(Boolean).join('\n'),
+                  };
+                }}
+                useDevicePixels={false}
+                getCursor={({ isDragging }) => isDragging ? 'grabbing' : 'grab'}
+                style={{ position: 'absolute', width: '100%', height: '100%' }}
+              />
+
+              <div className="pointer-events-none absolute inset-x-6 top-6 grid grid-cols-4 gap-3">
+                {[
+                  ['Matched', analysis.matches.length],
+                  ['Exits/public', exitSignal],
+                  ['Active', analysis.outcome.active],
+                  ['View', densityLabel(analysis.matches.length)],
+                ].map(([label, value]) => (
+                  <div key={label} className="rounded-[22px] border border-white/70 bg-white/75 px-4 py-3 shadow-[0_18px_50px_rgba(94,40,30,0.08)] backdrop-blur-xl">
+                    <div className="text-[11px] uppercase tracking-[0.14em] text-[#9b837b]">{label}</div>
+                    <div className="mt-1 text-[17px] font-normal leading-5 text-[#2b2422]">{value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pointer-events-none absolute bottom-6 left-6 flex flex-wrap gap-2 rounded-full border border-white/70 bg-white/80 px-3 py-2 text-xs text-[#6d5c56] shadow-[0_18px_50px_rgba(94,40,30,0.08)] backdrop-blur-xl">
+                <span className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#cd221f]" /> High fit</span>
+                <span className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#ee5c48]" /> Medium fit</span>
+                <span className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#bfa9a2]" /> Context</span>
+              </div>
+            </div>
+          </section>
+
+          <aside className="min-h-0 overflow-hidden rounded-[30px] border border-[#eadbd6] bg-white/84 shadow-[0_24px_70px_rgba(86,36,26,0.08)] backdrop-blur-xl">
+            <div className="flex h-full flex-col">
+              <div className="border-b border-[#f0e3df] px-6 py-5">
+                <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-[#c62924]">Investment brief</p>
+                <h2 className="mt-2 text-[21px] font-light leading-7 2xl:text-[25px] 2xl:leading-8">{activeThesis}</h2>
+              </div>
+
+              <div className="border-b border-[#f0e3df] px-4 py-3">
+                <div className="grid grid-cols-4 rounded-full bg-[#fff2ee] p-1">
+                  {([
+                    ['brief', 'Brief'],
+                    ['comps', 'Comps'],
+                    ['signals', 'Signals'],
+                    ['questions', 'Q&A'],
+                  ] as [InsightTab, string][]).map(([tab, label]) => (
+                    <motion.button
+                      key={tab}
+                      type="button"
+                      onClick={() => {
+                        setInsightTab(tab);
+                        setActiveNav(tab === 'comps' ? 'comps' : tab === 'questions' ? 'diligence' : 'solutions');
+                        notify(`${label} panel opened`);
+                      }}
+                      className={`rounded-full px-2 py-2 text-sm transition ${
+                        insightTab === tab ? 'bg-white text-[#c62924] shadow-sm' : 'text-[#7e6861] hover:text-[#241b1b]'
+                      }`}
+                      {...BUTTON_MOTION}
+                    >
+                      {label}
+                    </motion.button>
                   ))}
                 </div>
               </div>
 
-              <div className="flex gap-2">
-                <button
-                  type="submit"
-                  disabled={isSubmittingStartup}
-                  className={`flex-1 px-4 py-2 text-white rounded flex items-center justify-center ${
-                    isSubmittingStartup 
-                      ? 'bg-gray-400 cursor-not-allowed' 
-                      : 'bg-green-500 hover:bg-green-600'
-                  }`}
-                >
-                  {isSubmittingStartup ? (
-                    <>
-                      <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                      </svg>
-                      Adding...
-                    </>
-                  ) : (
-                    'Add Startup'
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={isSubmittingStartup}
-                  onClick={() => setShowForm(false)}
-                  className={`px-4 py-2 text-white rounded ${
-                    isSubmittingStartup 
-                      ? 'bg-gray-400 cursor-not-allowed' 
-                      : 'bg-gray-500 hover:bg-gray-600'
-                  }`}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+              <div className="clean-scroll flex-1 overflow-y-auto px-6 py-5">
+                <AnimatePresence mode="wait">
+                  {insightTab === 'brief' && (
+                  <motion.div key="brief" className="space-y-5" {...PANEL_MOTION}>
+                    <section>
+                      <h3 className="mb-2 text-[12px] font-medium uppercase tracking-[0.16em] text-[#a38c84]">Readout</h3>
+                      <p className="text-[15px] font-light leading-7 text-[#5f504b]">
+                        {analysis.matches.length >= 120
+                          ? 'The thesis maps into a visibly crowded category. The useful question is not whether companies exist, but whether the wedge avoids incumbent gravity.'
+                          : analysis.matches.length >= 35
+                            ? 'The thesis has enough company density for pattern matching without looking fully picked over.'
+                            : 'The thesis has sparse YC precedent. That can be interesting, but diligence should focus on market timing and buyer pull.'}
+                      </p>
+                    </section>
 
-      {/* Competitor Analysis Modal */}
-      {showAnalysisModal && selectedStartup && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white p-6 rounded-lg max-w-4xl w-full max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-xl font-bold">Competitor Analysis for {selectedStartup.name}</h3>
-              <button
-                onClick={() => {
-                  setShowAnalysisModal(false);
-                  setSelectedStartup(null);
-                  setAnalysisResults(null);
-                  setAnalysisProgress('');
-                }}
-                className="text-gray-500 hover:text-gray-700 text-2xl"
-              >
-                ×
-              </button>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="rounded-[22px] bg-[#fff2ee] p-4">
+                        <div className="text-[12px] text-[#a38c84]">Outcome signal</div>
+                        <div className="mt-1 text-3xl font-light text-[#c62924]">{exitSignal}</div>
+                      </div>
+                      <div className="rounded-[22px] bg-[#fff2ee] p-4">
+                        <div className="text-[12px] text-[#a38c84]">Density</div>
+                        <div className="mt-1 text-lg font-light leading-6">{densityLabel(analysis.matches.length)}</div>
+                      </div>
+                    </div>
+
+                    {selectedPoint && (
+                      <section className="rounded-[24px] border border-[#f0e0db] bg-white p-4">
+                        <h3 className="mb-2 text-[12px] font-medium uppercase tracking-[0.16em] text-[#a38c84]">Selected company</h3>
+                        <div className="text-lg font-normal">{selectedPoint.name}</div>
+                        <p className="mt-2 text-sm font-light leading-6 text-[#6d5c56]">
+                          {selectedPoint.long_description || selectedPoint.one_liner || 'No description available.'}
+                        </p>
+                        {selectedScoredPoint && (
+                          <div className="mt-3 text-xs text-[#9b837b]">
+                            Match reasons: {selectedScoredPoint.reasons.length ? selectedScoredPoint.reasons.join(' | ') : 'keyword overlap'}
+                          </div>
+                        )}
+                      </section>
+                    )}
+
+                    <section>
+                      <h3 className="mb-3 text-[12px] font-medium uppercase tracking-[0.16em] text-[#a38c84]">Fast memo</h3>
+                      <div className="space-y-2 text-sm font-light leading-6 text-[#5f504b]">
+                        <p>Best comp: {analysis.topComps[0]?.name || 'None yet'}.</p>
+                        <p>Most crowded sector: {analysis.crowdedZones[0]?.tag || 'No strong crowding signal'}.</p>
+                        <p>Potential whitespace: {analysis.whiteSpaces[0]?.tag || 'Sharpen the thesis to expose smaller pockets'}.</p>
+                      </div>
+                    </section>
+                  </motion.div>
+                  )}
+
+                  {insightTab === 'comps' && (
+                  <motion.div key="comps" className="space-y-3" {...PANEL_MOTION}>
+                    {analysis.topComps.map((point) => (
+                      <motion.button
+                        key={point.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedPoint(point);
+                          setInsightTab('brief');
+                          setActiveNav('solutions');
+                          notify(`${point.name} selected`);
+                        }}
+                        className="w-full rounded-[24px] border border-[#f0e0db] bg-white px-4 py-4 text-left transition hover:border-[#d7372f] hover:shadow-[0_18px_45px_rgba(110,38,28,0.08)]"
+                        {...BUTTON_MOTION}
+                      >
+                        <div className="flex items-start justify-between gap-4">
+                          <div>
+                            <div className="text-[16px] font-normal">{point.name}</div>
+                            <div className="mt-1 text-sm font-light leading-6 text-[#6d5c56]">{point.one_liner || 'No one-liner available'}</div>
+                          </div>
+                          <div className="shrink-0 text-right text-xs">
+                            <div className="font-medium text-[#c62924]">{fitScoreLabel(point.score)}</div>
+                            <div className="tabular-nums text-[#a38c84]">{point.score.toFixed(1)}</div>
+                          </div>
+                        </div>
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          {point.tags?.slice(0, 4).map((tag) => (
+                            <span key={tag} className="rounded-full border border-[#f0e0db] px-2.5 py-1 text-[11px] text-[#7e6861]">
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      </motion.button>
+                    ))}
+                  </motion.div>
+                  )}
+
+                  {insightTab === 'signals' && (
+                  <motion.div key="signals" className="space-y-6" {...PANEL_MOTION}>
+                    <SignalGroup title="Crowded zones" signals={analysis.crowdedZones} tone="red" />
+                    <SignalGroup title="White-space hints" signals={analysis.whiteSpaces} tone="soft" />
+                    <SignalGroup title="Failure watchlist" signals={analysis.riskZones} tone="dark" />
+                  </motion.div>
+                  )}
+
+                  {insightTab === 'questions' && (
+                  <motion.ol key="questions" className="space-y-3" {...PANEL_MOTION}>
+                    {diligenceQuestions.map((question, index) => (
+                      <li key={question} className="rounded-[24px] border border-[#f0e0db] bg-white p-4">
+                        <div className="mb-2 text-[12px] font-medium uppercase tracking-[0.16em] text-[#c62924]">Question {index + 1}</div>
+                        <p className="text-[15px] font-light leading-7 text-[#5f504b]">{question}</p>
+                      </li>
+                    ))}
+                  </motion.ol>
+                  )}
+                </AnimatePresence>
+              </div>
             </div>
-            
-            {!analysisResults && !analysisLoading && (
-              <div className="text-center py-8">
-                <div className="mb-4">
-                  <h4 className="text-lg font-semibold mb-2">Ready to analyze your startup!</h4>
-                  <p className="text-gray-600 mb-4">
-                    We'll research your top 5 competitors, analyze their strategies, 
-                    and provide insights on how to succeed in your market.
-                  </p>
-                </div>
-                <button
-                  onClick={handleCompetitorAnalysis}
-                  className="px-6 py-3 bg-blue-500 text-white rounded-lg hover:bg-blue-600 font-semibold"
-                >
-                  Start Deep Analysis
-                </button>
-              </div>
-            )}
-            
-            {analysisLoading && (
-              <div className="text-center py-8">
-                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4"></div>
-                <p className="text-gray-600">{analysisProgress}</p>
-              </div>
-            )}
-            
-            {analysisResults && (
-              <div className="analysis-results max-h-96 overflow-y-auto">
-                <div className="bg-gradient-to-r from-blue-50 to-indigo-50 p-4 rounded-lg mb-4">
-                  <h4 className="text-lg font-semibold text-gray-800 mb-2">🎯 Strategic Analysis Complete</h4>
-                  <p className="text-sm text-gray-600">Based on analysis of your top 5 competitors and market research</p>
-                </div>
-                <div 
-                  className="analysis-content"
-                  style={{
-                    fontSize: '15px',
-                    lineHeight: '1.7',
-                    color: '#374151'
-                  }}
-                  dangerouslySetInnerHTML={{ __html: analysisResults }}
-                />
-                <div className="mt-6 p-4 bg-green-50 rounded-lg border-l-4 border-green-400">
-                  <p className="text-sm text-green-700">
-                    💡 <strong>Next Steps:</strong> Use this analysis to refine your strategy and avoid common pitfalls. 
-                    Focus on the 90-day action plan to get started immediately.
-                  </p>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+          </aside>
+        </section>
+      </main>
     </div>
+  );
+}
+
+function SignalGroup({ title, signals, tone }: { title: string; signals: SignalStat[]; tone: 'red' | 'soft' | 'dark' }) {
+  const styles = {
+    red: 'border-[#f0d1ca] bg-[#fff2ee] text-[#92221d]',
+    soft: 'border-[#f2ddd5] bg-[#fffaf8] text-[#6d3a30]',
+    dark: 'border-[#eadbd6] bg-[#2b2422] text-white',
+  };
+
+  return (
+    <section>
+      <h3 className="mb-3 text-[12px] font-medium uppercase tracking-[0.16em] text-[#a38c84]">{title}</h3>
+      <div className="space-y-2">
+        {signals.map((signal) => (
+          <div key={signal.tag} className={`rounded-[22px] border px-4 py-3 ${styles[tone]}`}>
+            <div className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">{signal.tag}</span>
+              <span className="tabular-nums opacity-70">{signal.total} total</span>
+            </div>
+            <div className="mt-1 text-xs leading-5 opacity-75">
+              {signal.matched} thesis matches, {percent(signal.successRate)} acquired/public, {percent(signal.inactiveRate)} inactive.
+            </div>
+          </div>
+        ))}
+        {!signals.length && (
+          <p className="rounded-[22px] border border-[#f0e0db] bg-white px-4 py-3 text-sm font-light text-[#7e6861]">
+            No strong signal above the current threshold.
+          </p>
+        )}
+      </div>
+    </section>
   );
 }
